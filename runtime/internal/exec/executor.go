@@ -31,9 +31,14 @@ const maxRecursionDepth = 5000
 func executeFunction(ctx *extern.Context, birFunc *bir.BIRFunction, args []values.BalValue, parentFrame *Frame) values.BalValue {
 	frame := createFunctionFrame(ctx, birFunc, args, parentFrame)
 	bb := &birFunc.BasicBlocks[0]
-	if len(birFunc.ErrorTable) > 0 {
+	switch {
+	case debugEnabled && len(birFunc.ErrorTable) > 0:
+		executeFunctionWithTrapDebug(ctx, birFunc, bb, frame)
+	case debugEnabled:
+		executeFunctionNoTrapDebug(ctx, bb, frame)
+	case len(birFunc.ErrorTable) > 0:
 		executeFunctionWithTrap(ctx, birFunc, bb, frame)
-	} else {
+	default:
 		executeFunctionNoTrap(ctx, bb, frame)
 	}
 	result := frame.Local(0)
