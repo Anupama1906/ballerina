@@ -134,11 +134,13 @@ func (c *Controller) Stop(strandID uint64, functionKey string, loc bir.Location)
 // Continue resumes every stopped strand.
 func (c *Controller) Continue() {
 	c.mu.Lock()
-	listener := c.release()
-	c.mu.Unlock()
-	if listener != nil {
-		listener(Event{Kind: EventContinued})
+	defer c.mu.Unlock()
+	// Emit before releasing, so the listener sees continued before any
+	// stopped event from a resumed strand.
+	if c.listener != nil {
+		c.listener(Event{Kind: EventContinued})
 	}
+	c.release()
 }
 
 // Detach turns the debugger off: it removes all breakpoints and resumes
@@ -153,8 +155,7 @@ func (c *Controller) Detach() {
 
 // release wakes the strands waiting on the current resume channel and
 // replaces it. The caller must hold c.mu.
-func (c *Controller) release() func(Event) {
+func (c *Controller) release() {
 	close(c.resume)
 	c.resume = make(chan struct{})
-	return c.listener
 }

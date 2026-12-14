@@ -34,6 +34,7 @@ import (
 
 	"github.com/ballerina-nutcracker/ballerina/bir"
 	bircodec "github.com/ballerina-nutcracker/ballerina/bir/codec"
+	"github.com/ballerina-nutcracker/ballerina/cli/internal/debugserver"
 	balctx "github.com/ballerina-nutcracker/ballerina/context"
 	"github.com/ballerina-nutcracker/ballerina/platform/palnative"
 	"github.com/ballerina-nutcracker/ballerina/runtime"
@@ -168,6 +169,13 @@ func Run(birPkgs []*bir.BIRPackage, tyEnv semtypes.Env) int {
 	defer cleanupSignals()
 
 	rt := runtime.NewRuntime(pal, tyEnv)
+	// No-op unless BAL_DEBUG=true. Must run before the first Init.
+	stopDebug, err := debugserver.StartFromEnv(pal, rt)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "ballerina: debugger:", err)
+		return 1
+	}
+	defer stopDebug()
 	var initErr error
 	for _, pkg := range birPkgs {
 		if err := rt.Init(*pkg); err != nil {
