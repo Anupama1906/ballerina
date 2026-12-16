@@ -46,46 +46,7 @@ import (
 const (
 	envDebug     = "BAL_DEBUG"
 	envDebugAddr = "BAL_DEBUG_ADDR"
-	defaultAddr  = "127.0.0.1:9005"
-	path         = "/tui"
 )
-
-type request struct {
-	Seq       int             `json:"seq"`
-	Command   string          `json:"command"`
-	Arguments json.RawMessage `json:"arguments,omitempty"`
-}
-
-type setBreakpointArgs struct {
-	File string `json:"file"`
-	Line int    `json:"line"`
-}
-
-type response struct {
-	Type       string `json:"type"`
-	RequestSeq int    `json:"request_seq"`
-	Command    string `json:"command"`
-	Success    bool   `json:"success"`
-	Message    string `json:"message,omitempty"`
-}
-
-type event struct {
-	Type  string `json:"type"`
-	Event string `json:"event"`
-	Body  any    `json:"body,omitempty"`
-}
-
-type stoppedBody struct {
-	Reason   string `json:"reason"`
-	ThreadID uint64 `json:"threadId,omitempty"`
-	File     string `json:"file,omitempty"`
-	Line     int    `json:"line,omitempty"`
-	Function string `json:"function,omitempty"`
-}
-
-type terminatedBody struct {
-	Reason string `json:"reason"`
-}
 
 type server struct {
 	dbg *runtime.Debugger
@@ -115,7 +76,7 @@ func StartFromEnv(p pal.Platform, rt *runtime.Runtime) (stop func(), err error) 
 	}
 	addr := p.OS.GetEnv(envDebugAddr)
 	if addr == "" {
-		addr = defaultAddr
+		addr = DefaultAddr
 	}
 	host, portStr, err := net.SplitHostPort(addr)
 	if err != nil {
@@ -135,20 +96,20 @@ func StartFromEnv(p pal.Platform, rt *runtime.Runtime) (stop func(), err error) 
 	s.dbg.SetListener(s.onDebugEvent)
 
 	mux := http.NewServeMux()
-	mux.HandleFunc(path, s.handleTUI)
+	mux.HandleFunc(Path, s.handleTUI)
 	handle, err := p.HTTP.Listen(pal.ServerConfig{Host: host, Port: port, HTTPVersion: "1.1"}, mux)
 	if err != nil {
 		return nil, fmt.Errorf("listening on %s: %w", addr, err)
 	}
-	fmt.Fprintf(os.Stderr, "debugger listening on ws://%s%s\n", addr, path)
+	fmt.Fprintf(os.Stderr, "debugger listening on ws://%s%s\n", addr, Path)
 	fmt.Fprintln(os.Stderr, "waiting for a debug client to continue...")
 
 	// Queued until a client connects.
-	s.send(event{Type: "event", Event: "stopped", Body: stoppedBody{Reason: "entry"}})
+	s.send(NewEvent(EventStopped, StoppedBody{Reason: ReasonEntry}))
 	<-s.started
 
 	return func() {
-		s.send(event{Type: "event", Event: "terminated", Body: terminatedBody{Reason: "programExited"}})
+		s.send(NewEvent(EventTerminated, TerminatedBody{Reason: ReasonProgramExited}))
 		s.closeOut()
 		select {
 		case <-s.writerDone:
@@ -183,29 +144,29 @@ func (s *server) writeLoop(conn *websocket.Conn) {
 
 func (s *server) readLoop(conn *websocket.Conn) {
 	for {
-		var req request
+		var req Request
 		if err := conn.ReadJSON(&req); err != nil {
 			return
 		}
 		switch req.Command {
-		case "setBreakpoint":
-			var args setBreakpointArgs
+		case CommandSetBreakpoint:
+			var args SetBreakpointArgs
 			if err := json.Unmarshal(req.Arguments, &args); err != nil || args.File == "" || args.Line < 1 {
 				s.reply(req, false, "expected arguments {\"file\": string, \"line\": int >= 1}")
 				continue
 			}
 			s.dbg.AddBreakpoint(args.File, args.Line)
 			s.reply(req, true, "")
-		case "continue":
+		case CommandContinue:
 			s.reply(req, true, "")
 			if s.start() {
-				s.send(event{Type: "event", Event: "continued"})
+				s.send(NewEvent(EventContinued, nil))
 			} else {
 				s.dbg.Continue() // emits continued through onDebugEvent
 			}
-		case "terminate":
+		case CommandTerminate:
 			s.reply(req, true, "")
-			s.send(event{Type: "event", Event: "terminated", Body: terminatedBody{Reason: "debuggerTerminated"}})
+			s.send(NewEvent(EventTerminated, TerminatedBody{Reason: ReasonDebuggerTerminated}))
 			s.closeOut() // the writer flushes, then closes the connection
 			return
 		default:
@@ -228,20 +189,20 @@ func (s *server) start() bool {
 func (s *server) onDebugEvent(e runtime.DebugEvent) {
 	switch e.Kind {
 	case runtime.DebugEventStopped:
-		s.send(event{Type: "event", Event: "stopped", Body: stoppedBody{
-			Reason:   "breakpoint",
+		s.send(NewEvent(EventStopped, StoppedBody{
+			Reason:   ReasonBreakpoint,
 			ThreadID: e.Stop.StrandID,
 			File:     e.Stop.File,
 			Line:     e.Stop.Line,
 			Function: e.Stop.Function,
-		}})
+		}))
 	case runtime.DebugEventContinued:
-		s.send(event{Type: "event", Event: "continued"})
+		s.send(NewEvent(EventContinued, nil))
 	}
 }
 
-func (s *server) reply(req request, success bool, message string) {
-	s.send(response{Type: "response", RequestSeq: req.Seq, Command: req.Command, Success: success, Message: message})
+func (s *server) reply(req Request, success bool, message string) {
+	s.send(Response{Type: TypeResponse, RequestSeq: req.Seq, Command: req.Command, Success: success, Message: message})
 }
 
 // send queues msg for the client without blocking. Messages are dropped once
