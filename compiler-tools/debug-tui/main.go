@@ -14,64 +14,99 @@
 // specific language governing permissions and limitations
 // under the License.
 
+// Command debug-tui is a terminal client for the debug server of a Ballerina
+// executable built with `bal build` and started with BAL_DEBUG=true. It needs
+// neither bal nor balrt: it only speaks JSON over the WebSocket.
+//
+// Usage:
+//
+//	debug-tui [-addr 127.0.0.1:9005]
 package main
 
 import (
 	"bufio"
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
+	"io"
+	"os"
 	"strconv"
 	"strings"
 
 	"github.com/gorilla/websocket"
-	"github.com/spf13/cobra"
-
-	"github.com/ballerina-nutcracker/ballerina/cli/internal/debugserver"
 )
 
 const (
-	tuiPrompt = "(bal-dbg) "
-	tuiHelp   = `commands:
+	defaultAddr = "127.0.0.1:9005"
+	path        = "/tui"
+
+	prompt = "(bal-dbg) "
+	help   = `commands:
   break <file>:<line>   (b)  set a breakpoint, e.g. b main.bal:6
   continue              (c)  start, or resume the stopped strands
   terminate             (q)  end the debug session; the program keeps running
   help                  (h)  show this help`
 )
 
-var debugTUICmd = createDebugTUICmd()
+// The wire format of the debug server (cli/internal/debugserver). This tool
+// keeps its own copy on purpose: like any other client, it depends only on
+// the JSON, not on the server's Go code.
 
-// createDebugTUICmd creates the hidden 'debug-tui' command, a text client
-// for the debug server of a program started with BAL_DEBUG=true.
-func createDebugTUICmd() *cobra.Command {
-	var addr string
-
-	cmd := &cobra.Command{
-		Use:   "debug-tui",
-		Short: "Debug a program running with BAL_DEBUG=true from the terminal",
-		Long: `	Connect to the debug server of a program built with 'bal build' and
-	started with BAL_DEBUG=true, then set breakpoints and continue.`,
-		Args:   cobra.NoArgs,
-		Hidden: true,
-		RunE: func(cmd *cobra.Command, args []string) error {
-			return runDebugTUI(cmd, addr)
-		},
-	}
-
-	cmd.Flags().StringVar(&addr, "addr", debugserver.DefaultAddr, "address of the debug server (BAL_DEBUG_ADDR)")
-
-	return cmd
+type request struct {
+	Seq       int             `json:"seq"`
+	Command   string          `json:"command"`
+	Arguments json.RawMessage `json:"arguments,omitempty"`
 }
 
-func runDebugTUI(cmd *cobra.Command, addr string) error {
-	url := "ws://" + addr + debugserver.Path
+type setBreakpointArgs struct {
+	File string `json:"file"`
+	Line int    `json:"line"`
+}
+
+// serverMessage decodes any message from the server: a response or an event.
+type serverMessage struct {
+	Type string `json:"type"` // "response" or "event"
+
+	// Response fields.
+	RequestSeq int    `json:"request_seq"`
+	Command    string `json:"command"`
+	Success    bool   `json:"success"`
+	Message    string `json:"message"`
+
+	// Event fields.
+	Event string          `json:"event"`
+	Body  json.RawMessage `json:"body"`
+}
+
+type stoppedBody struct {
+	Reason   string `json:"reason"` // "entry" or "breakpoint"
+	ThreadID uint64 `json:"threadId"`
+	File     string `json:"file"`
+	Line     int    `json:"line"`
+	Function string `json:"function"`
+}
+
+type terminatedBody struct {
+	Reason string `json:"reason"` // "programExited" or "debuggerTerminated"
+}
+
+func main() {
+	addr := flag.String("addr", defaultAddr, "address of the debug server (BAL_DEBUG_ADDR of the program)")
+	flag.Parse()
+	if err := run(*addr, os.Stdin, os.Stdout); err != nil {
+		fmt.Fprintln(os.Stderr, "debug-tui:", err)
+		os.Exit(1)
+	}
+}
+
+func run(addr string, in io.Reader, out io.Writer) error {
+	url := "ws://" + addr + path
 	conn, _, err := websocket.DefaultDialer.Dial(url, nil)
 	if err != nil {
 		return fmt.Errorf("connecting to %s: %w", url, err)
 	}
 	defer conn.Close()
-
-	out := cmd.OutOrStdout()
 	fmt.Fprintf(out, "connected to %s\n", url)
 
 	// Print messages from the server until it terminates the session.
@@ -79,20 +114,20 @@ func runDebugTUI(cmd *cobra.Command, addr string) error {
 	go func() {
 		defer close(done)
 		for {
-			var msg debugserver.ServerMessage
+			var msg serverMessage
 			if err := conn.ReadJSON(&msg); err != nil {
 				fmt.Fprintln(out, "■ connection closed")
 				return
 			}
-			text, prompt := formatTUIMessage(msg)
+			text, showPrompt := formatMessage(msg)
 			if text != "" {
 				fmt.Fprintln(out, text)
 			}
-			if msg.Type == debugserver.TypeEvent && msg.Event == debugserver.EventTerminated {
+			if msg.Type == "event" && msg.Event == "terminated" {
 				return
 			}
-			if prompt {
-				fmt.Fprint(out, tuiPrompt)
+			if showPrompt {
+				fmt.Fprint(out, prompt)
 			}
 		}
 	}()
@@ -102,7 +137,7 @@ func runDebugTUI(cmd *cobra.Command, addr string) error {
 	lines := make(chan string)
 	go func() {
 		defer close(lines)
-		scanner := bufio.NewScanner(cmd.InOrStdin())
+		scanner := bufio.NewScanner(in)
 		for scanner.Scan() {
 			lines <- scanner.Text()
 		}
@@ -120,17 +155,17 @@ func runDebugTUI(cmd *cobra.Command, addr string) error {
 			line = strings.TrimSpace(line)
 			switch line {
 			case "":
-				fmt.Fprint(out, tuiPrompt)
+				fmt.Fprint(out, prompt)
 				continue
 			case "help", "h":
-				fmt.Fprintln(out, tuiHelp)
-				fmt.Fprint(out, tuiPrompt)
+				fmt.Fprintln(out, help)
+				fmt.Fprint(out, prompt)
 				continue
 			}
-			req, err := parseTUICommand(line)
+			req, err := parseCommand(line)
 			if err != nil {
 				fmt.Fprintln(out, "✗", err)
-				fmt.Fprint(out, tuiPrompt)
+				fmt.Fprint(out, prompt)
 				continue
 			}
 			seq++
@@ -142,69 +177,69 @@ func runDebugTUI(cmd *cobra.Command, addr string) error {
 	}
 }
 
-// parseTUICommand turns a line typed by the user into a request. The caller
+// parseCommand turns a line typed by the user into a request. The caller
 // sets Seq.
-func parseTUICommand(line string) (debugserver.Request, error) {
+func parseCommand(line string) (request, error) {
 	fields := strings.Fields(line)
 	if len(fields) == 0 {
-		return debugserver.Request{}, errors.New("empty command")
+		return request{}, errors.New("empty command")
 	}
 	switch fields[0] {
 	case "break", "b":
 		usage := errors.New("usage: break <file>:<line>, e.g. b main.bal:6")
 		if len(fields) != 2 {
-			return debugserver.Request{}, usage
+			return request{}, usage
 		}
 		i := strings.LastIndex(fields[1], ":")
 		if i <= 0 {
-			return debugserver.Request{}, usage
+			return request{}, usage
 		}
 		n, err := strconv.Atoi(fields[1][i+1:])
 		if err != nil || n < 1 {
-			return debugserver.Request{}, usage
+			return request{}, usage
 		}
-		args, err := json.Marshal(debugserver.SetBreakpointArgs{File: fields[1][:i], Line: n})
+		args, err := json.Marshal(setBreakpointArgs{File: fields[1][:i], Line: n})
 		if err != nil {
-			return debugserver.Request{}, err
+			return request{}, err
 		}
-		return debugserver.Request{Command: debugserver.CommandSetBreakpoint, Arguments: args}, nil
+		return request{Command: "setBreakpoint", Arguments: args}, nil
 	case "continue", "c":
-		return debugserver.Request{Command: debugserver.CommandContinue}, nil
+		return request{Command: "continue"}, nil
 	case "terminate", "q":
-		return debugserver.Request{Command: debugserver.CommandTerminate}, nil
+		return request{Command: "terminate"}, nil
 	default:
-		return debugserver.Request{}, fmt.Errorf("unknown command %q; type 'help'", fields[0])
+		return request{}, fmt.Errorf("unknown command %q; type 'help'", fields[0])
 	}
 }
 
-// formatTUIMessage returns the line to print for a server message, and
-// whether to show the prompt after it: only when the user is expected to
-// type, so the prompt does not mix with output from a running program.
-func formatTUIMessage(msg debugserver.ServerMessage) (text string, prompt bool) {
+// formatMessage returns the line to print for a server message, and whether
+// to show the prompt after it: only when the user is expected to type, so the
+// prompt does not mix with output from a running program.
+func formatMessage(msg serverMessage) (text string, showPrompt bool) {
 	switch msg.Type {
-	case debugserver.TypeResponse:
+	case "response":
 		if !msg.Success {
 			return fmt.Sprintf("✗ %s: %s", msg.Command, msg.Message), true
 		}
-		if msg.Command == debugserver.CommandSetBreakpoint {
+		if msg.Command == "setBreakpoint" {
 			return "✓ breakpoint set", true
 		}
 		return "", false // continue/terminate are reported by their events
-	case debugserver.TypeEvent:
+	case "event":
 		switch msg.Event {
-		case debugserver.EventStopped:
-			var body debugserver.StoppedBody
+		case "stopped":
+			var body stoppedBody
 			_ = json.Unmarshal(msg.Body, &body)
-			if body.Reason == debugserver.ReasonEntry {
+			if body.Reason == "entry" {
 				return "⏸ paused at program entry; set breakpoints, then 'continue'", true
 			}
 			return fmt.Sprintf("⏸ strand %d stopped at %s:%d in %s", body.ThreadID, body.File, body.Line, body.Function), true
-		case debugserver.EventContinued:
+		case "continued":
 			return "▶ running", false
-		case debugserver.EventTerminated:
-			var body debugserver.TerminatedBody
+		case "terminated":
+			var body terminatedBody
 			_ = json.Unmarshal(msg.Body, &body)
-			if body.Reason == debugserver.ReasonDebuggerTerminated {
+			if body.Reason == "debuggerTerminated" {
 				return "■ debugger terminated; the program continues without breakpoints", false
 			}
 			return "■ program exited", false

@@ -18,8 +18,9 @@ package debugserver
 
 import "encoding/json"
 
-// The messages exchanged between the debug server and its clients. They are
-// shared by the server and `bal debug-tui`, and follow DAP naming.
+// The messages exchanged between the debug server and its clients, named
+// after DAP. Clients such as compiler-tools/debug-tui depend only on this
+// JSON format, not on these Go types: keep the JSON stable.
 
 const (
 	// Path is the WebSocket endpoint of the debug server.
@@ -101,20 +102,4 @@ type StoppedBody struct {
 // TerminatedBody is the body of EventTerminated.
 type TerminatedBody struct {
 	Reason string `json:"reason"`
-}
-
-// ServerMessage decodes any message from the server, a Response or an Event,
-// on the client side. Type says which fields are set.
-type ServerMessage struct {
-	Type string `json:"type"`
-
-	// Response fields.
-	RequestSeq int    `json:"request_seq"`
-	Command    string `json:"command"`
-	Success    bool   `json:"success"`
-	Message    string `json:"message"`
-
-	// Event fields.
-	Event string          `json:"event"`
-	Body  json.RawMessage `json:"body"`
 }

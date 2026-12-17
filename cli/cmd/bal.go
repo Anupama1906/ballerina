@@ -58,7 +58,6 @@ func main() {
 	rootCmd.AddCommand(versionCmd)
 	rootCmd.AddCommand(startLangServerCmd)
 	rootCmd.AddCommand(testCmd)
-	rootCmd.AddCommand(debugTUICmd)
 
 	if err := rootCmd.Execute(); err != nil {
 		os.Exit(1)
